@@ -34,6 +34,7 @@ os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend.ascend_config import init_ascend_config
+from vllm_ascend.attention.int8_kv_cache import INT8_PER_TOKEN_HEAD
 
 # isort: off
 from vllm_ascend.utils import (
@@ -457,7 +458,11 @@ class NPUPlatform(Platform):
 
         ascend_config.update_compile_ranges_split_points()
 
-        if model_config and hasattr(model_config.hf_text_config, "index_topk"):
+        if cache_config.cache_dtype == INT8_PER_TOKEN_HEAD:
+            from vllm_ascend.attention.int8_kv_config import validate_int8_kv_config
+
+            validate_int8_kv_config(vllm_config, ascend_config)
+        elif hasattr(model_config.hf_text_config, "index_topk"):
             vllm_config.cache_config.cache_dtype = str(model_config.dtype).replace("torch.", "")
 
         ascend_fusion_config = ascend_config.ascend_fusion_config
@@ -808,6 +813,9 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
+        if getattr(attn_selector_config, "kv_cache_dtype", None) == INT8_PER_TOKEN_HEAD:
+            return "vllm_ascend.attention.int8_kv_backend.AscendInt8KVBackend"
+
         use_compress = getattr(attn_selector_config, "use_compress", False)
         key = (attn_selector_config.use_mla, attn_selector_config.use_sparse)
 

@@ -1024,6 +1024,22 @@ class TestNPUPlatform(TestBase):
         result = self.platform.get_attn_backend_cls("ascend", attn_selector_config)
         self.assertEqual(result, "vllm_ascend.attention.attention_v1.AscendAttentionBackend")
 
+    def test_get_attn_backend_cls_int8_kv_is_opt_in(self):
+        selector_config = AttentionSelectorConfig(
+            dtype=torch.bfloat16,
+            head_size=256,
+            kv_cache_dtype="int8_per_token_head",
+            block_size=128,
+        )
+        self.assertEqual(
+            self.platform.get_attn_backend_cls(None, selector_config),
+            "vllm_ascend.attention.int8_kv_backend.AscendInt8KVBackend",
+        )
+        self.assertEqual(
+            self.platform.get_attn_backend_cls(None, selector_config._replace(kv_cache_dtype="auto")),
+            "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
+        )
+
     def test_get_punica_wrapper(self):
         result = self.platform.get_punica_wrapper()
 
