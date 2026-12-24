@@ -1024,20 +1024,26 @@ class TestNPUPlatform(TestBase):
         result = self.platform.get_attn_backend_cls("ascend", attn_selector_config)
         self.assertEqual(result, "vllm_ascend.attention.attention_v1.AscendAttentionBackend")
 
-    def test_get_attn_backend_cls_int8_kv_is_opt_in(self):
+    @patch("vllm_ascend.attention.quantized_kv_config.get_ascend_device_type", return_value=AscendDeviceType.A2)
+    def test_get_attn_backend_cls_quantized_kv_is_opt_in(self, _device_type):
         selector_config = AttentionSelectorConfig(
             dtype=torch.bfloat16,
             head_size=256,
             kv_cache_dtype="int8_per_token_head",
             block_size=128,
         )
-        self.assertEqual(
-            self.platform.get_attn_backend_cls(None, selector_config),
-            "vllm_ascend.attention.int8_kv_backend.AscendInt8KVBackend",
-        )
+        for cache_dtype in ("int8_per_token_head", "int4_per_token_head", "fp8_e4m3"):
+            self.assertEqual(
+                self.platform.get_attn_backend_cls(None, selector_config._replace(kv_cache_dtype=cache_dtype)),
+                "vllm_ascend.attention.quantized_kv_backend.AscendQuantizedKVBackend",
+            )
         self.assertEqual(
             self.platform.get_attn_backend_cls(None, selector_config._replace(kv_cache_dtype="auto")),
             "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
+        )
+        self.assertEqual(
+            self.platform.get_attn_backend_cls(None, selector_config._replace(kv_cache_dtype="fp8_e4m3", use_mla=True)),
+            "vllm_ascend.attention.mla_v1.AscendMLABackend",
         )
 
     def test_get_punica_wrapper(self):
