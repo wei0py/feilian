@@ -15,7 +15,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
-"""Eager Ascend attention backend for per-token, per-head INT8 KV."""
+"""Eager Ascend attention with quantized KV storage and model-dtype FIA."""
 
 import torch
 import torch_npu
@@ -27,31 +27,33 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendMetadata,
 )
-from vllm_ascend.attention.int8_kv_cache import (
-    Int8KVCache,
-    read_int8_kv_cache,
-    write_int8_kv_cache,
+from vllm_ascend.attention.quantized_kv_cache import (
+    FP8_E4M3,
+    QUANTIZED_KV_DTYPES,
+    QuantizedKVCache,
+    read_quantized_kv_cache,
+    write_quantized_kv_cache,
 )
 from vllm_ascend.memcache_comm_fence import record_attention_compute_start
 
 
-class AscendInt8KVBackend(AscendAttentionBackend):
+class AscendQuantizedKVBackend(AscendAttentionBackend):
     # Inherit CUSTOM as the vLLM enum name. The platform selects the class by path.
-    supported_kv_cache_dtypes = ["int8_per_token_head"]
+    supported_kv_cache_dtypes = list(QUANTIZED_KV_DTYPES)
 
     @staticmethod
-    def get_impl_cls() -> type["AscendInt8KVImpl"]:
-        return AscendInt8KVImpl
+    def get_impl_cls() -> type["AscendQuantizedKVImpl"]:
+        return AscendQuantizedKVImpl
 
 
-class AscendInt8KVImpl(AscendAttentionBackendImpl):
+class AscendQuantizedKVImpl(AscendAttentionBackendImpl):
     def forward(
         self,
         layer: AttentionLayer,
         query: torch.Tensor,
         key: torch.Tensor | None,
         value: torch.Tensor | None,
-        kv_cache: Int8KVCache,
+        kv_cache: QuantizedKVCache,
         attn_metadata: AscendMetadata | None,
         output: torch.Tensor | None = None,
         output_scale: torch.Tensor | None = None,
@@ -64,8 +66,7 @@ class AscendInt8KVImpl(AscendAttentionBackendImpl):
 
         assert output is not None, "Output tensor must be provided."
         if output_scale is not None or output_block_scale is not None:
-            raise NotImplementedError("Ascend INT8 KV does not support fused output quantization.")
-        assert layer._k_scale_float == 1.0 and layer._v_scale_float == 1.0
+            raise NotImplementedError("Ascend quantized KV does not support fused output quantization.")
         if attn_metadata is None:
             return output.zero_()
 
@@ -75,22 +76,34 @@ class AscendInt8KVImpl(AscendAttentionBackendImpl):
         if num_tokens == 0:
             return output.zero_()
 
+        cache_dtype = self.kv_cache_dtype
+        fp8_scales = (layer._k_scale_float, layer._v_scale_float)
+        if cache_dtype != FP8_E4M3:
+            assert fp8_scales == (1.0, 1.0)
+
         if key is not None and value is not None and self.kv_sharing_target_layer_name is None:
-            write_int8_kv_cache(key[:num_tokens], value[:num_tokens], cache, metadata.slot_mapping[:num_tokens])
+            write_quantized_kv_cache(
+                key[:num_tokens], value[:num_tokens], cache, metadata.slot_mapping[:num_tokens], cache_dtype, fp8_scales
+            )
             logger.info_once(
-                "Ascend INT8 KV write via index_copy_: K/V=%s/%s, K/V scale=%s/%s, scale dtype=%s",
+                "Ascend quantized KV write: format=%s, storage=%s/%s, bytes_per_head=%d, scales=%s",
+                cache_dtype,
                 cache[0].dtype,
                 cache[1].dtype,
-                tuple(cache[2].shape),
-                tuple(cache[3].shape),
-                cache[2].dtype,
+                cache[0].shape[-1],
+                "per-tensor FP32" if cache_dtype == FP8_E4M3 else "per-token-head FP32",
             )
 
         record_attention_compute_start()
         query_ends = [end for end in metadata.actual_seq_lengths_q if end <= num_tokens]
         assert query_ends and query_ends[-1] == num_tokens
-        key, value, kv_ends = read_int8_kv_cache(
-            cache, metadata.block_tables, metadata.seq_lens_list[: len(query_ends)], query.dtype
+        key, value, kv_ends = read_quantized_kv_cache(
+            cache,
+            metadata.block_tables,
+            metadata.seq_lens_list[: len(query_ends)],
+            query.dtype,
+            cache_dtype,
+            fp8_scales,
         )
         attn_output, _ = torch_npu.npu_fused_infer_attention_score(
             query=query[:num_tokens].contiguous(),
@@ -108,10 +121,11 @@ class AscendInt8KVImpl(AscendAttentionBackendImpl):
         output[:num_tokens] = attn_output.view(num_tokens, self.num_heads, self.head_size)
         output[num_tokens:].zero_()
         logger.info_once(
-            "Ascend INT8 KV read via index_select and FIA TND: state=%s, K/V=%s/%s, compute=%s",
-            metadata.attn_state.name,
+            "Ascend quantized KV read: format=%s, storage=%s/%s, state=%s, compute=%s",
+            cache_dtype,
             cache[0].dtype,
             cache[1].dtype,
+            metadata.attn_state.name,
             query.dtype,
         )
         return output

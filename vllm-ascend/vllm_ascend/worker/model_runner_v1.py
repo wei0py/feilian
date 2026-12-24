@@ -116,13 +116,13 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAtt
 from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSACPMetadataBuilder
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
-from vllm_ascend.attention.int8_kv_cache import INT8_PER_TOKEN_HEAD
-from vllm_ascend.attention.int8_kv_config import (
-    configure_int8_kv_specs,
-    is_int8_kv_spec,
-    reshape_int8_kv_cache,
-)
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.quantized_kv_config import (
+    configure_quantized_kv_specs,
+    is_quantized_kv_spec,
+    reshape_quantized_kv_cache,
+    uses_quantized_kv_backend,
+)
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     get_sfa_qsfa_packed_head_dim,
@@ -4043,6 +4043,8 @@ class NPUModelRunner(GPUModelRunner):
         # prefill disaggregation need the addr of cache tensor be aligned with 2M
         alignment = 2 * 1024 * 1024
         layer_kv_cache_spec = self._get_layer_kv_cache_specs(kv_cache_config)
+        cache_dtype = self.cache_config.cache_dtype
+        uses_quantized_kv = uses_quantized_kv_backend(cache_dtype, self.model_config.use_mla)
         # If some tensors are shared by linear layers and attention layers,
         # the same tensor format must be maintained even if some layers
         # have only linear or attention layers, for example, the mtp layer.
@@ -4057,10 +4059,10 @@ class NPUModelRunner(GPUModelRunner):
             self.hybrid_with_attn_and_mamba = self.hybrid_with_attn_and_mamba or (use_mamba and use_attn)
             for idx in range(len(kv_cache_tensor.shared_by)):
                 layer_name = kv_cache_tensor.shared_by[idx]
-                # Single raw tensor for Mamba, hybrid layers, INT8 KV and cache-only layers.
+                # Single raw tensor for Mamba, hybrid layers, quantized KV and cache-only layers.
                 if (
                     "linear_attn" in layer_name
-                    or is_int8_kv_spec(layer_kv_cache_spec[layer_name])
+                    or (uses_quantized_kv and is_quantized_kv_spec(layer_kv_cache_spec[layer_name], cache_dtype))
                     or self.hybrid_with_attn_and_mamba
                     or "cache_only_layers" in layer_name
                     or is_hidden_state_cache_spec(layer_kv_cache_spec.get(layer_name))
@@ -4282,6 +4284,8 @@ class NPUModelRunner(GPUModelRunner):
         """
         kv_caches: dict[str, torch.Tensor] = {}
         layer_kv_cache_spec = self._get_layer_kv_cache_specs(kv_cache_config)
+        cache_dtype = self.cache_config.cache_dtype
+        uses_quantized_kv = uses_quantized_kv_backend(cache_dtype, self.model_config.use_mla)
         for group in self._kv_cache_spec_attn_group_iterator():
             attn_backend = group.backend
             current_kv_cache_spec = group.kv_cache_spec
@@ -4290,12 +4294,13 @@ class NPUModelRunner(GPUModelRunner):
                     continue
 
                 current_kv_cache_spec = layer_kv_cache_spec[layer_name]
-                if is_int8_kv_spec(current_kv_cache_spec):
-                    kv_caches[layer_name] = reshape_int8_kv_cache(
+                if uses_quantized_kv and is_quantized_kv_spec(current_kv_cache_spec, cache_dtype):
+                    kv_caches[layer_name] = reshape_quantized_kv_cache(
                         kv_cache_raw_tensors[layer_name],
                         current_kv_cache_spec,
                         self.kernel_block_sizes[group.kv_cache_group_id][0],
                         kv_cache_config.num_blocks,
+                        cache_dtype,
                     )
                     continue
 
@@ -4948,8 +4953,9 @@ class NPUModelRunner(GPUModelRunner):
                 if spec := mamba_module.get_kv_cache_spec(self.vllm_config):
                     kv_cache_spec[layer_name] = spec
                     mamba_page_size_padded = spec.page_size_bytes
-        if self.cache_config.cache_dtype == INT8_PER_TOKEN_HEAD:
-            kv_cache_spec = configure_int8_kv_specs(kv_cache_spec, attn_layer_names)
+        cache_dtype = self.cache_config.cache_dtype
+        if uses_quantized_kv_backend(cache_dtype, self.model_config.use_mla):
+            kv_cache_spec = configure_quantized_kv_specs(kv_cache_spec, attn_layer_names, cache_dtype)
         elif mamba_layers:
             # align attn_page_size to mamba_page_size_padded
             for layer_name in attn_layer_names:
